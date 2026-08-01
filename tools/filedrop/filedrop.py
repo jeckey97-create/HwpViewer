@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """filedrop - 같은 랜(학교 와이파이)에 있는 다른 컴퓨터로 파일을 보내는 작은 도구.
 
-■ 수업용 (학생 화면에 바로 띄우기)
+■ 수업 화면 - 학생 PC 에 아무것도 설치하지 않는 방법 (권장)
+    선생님 PC:  python filedrop.py class
+  학생은 브라우저에 주소만 한 번 치고 그대로 둡니다. 선생님이 자료를 올리면
+  학생 화면에 저절로 나타납니다 (PDF·사진·동영상·txt 는 클릭조차 필요 없음).
+  재부팅하면 초기화되는 학교 PC 에서도 됩니다. 남는 게 없으니까요.
+
+■ 밀어넣기 - 학생 PC 에서 프로그램을 켜 둘 수 있을 때
     학생 PC:    python filedrop.py student --code 3학년2반
     선생님 PC:  python filedrop.py push 학습지.hwpx --code 3학년2반
-  학생 PC 를 알아서 찾아 파일을 밀어넣고, 학생 쪽에서 자동으로 열립니다.
-  (더블클릭 필요 없음)
+  학생 PC 를 알아서 찾아 파일을 밀어넣고, 받은 파일이 자동으로 열립니다.
 
-■ 브라우저용 (받는 쪽에 아무것도 설치 못 할 때)
-    python filedrop.py send 보고서.hwpx 사진.png   # 남이 받아가게 함
-    python filedrop.py recv                        # 남이 나에게 올리게 함
+■ 일대일로 주고받기
+    python filedrop.py send 보고서.hwpx   # 남이 브라우저로 받아가게 함
+    python filedrop.py recv               # 남이 나에게 올리게 함
 
 안전장치: 네트워크로 받은 파일 중 문서·이미지·PDF 같은 열람용만 자동으로 열고,
 .exe/.bat/.vbs 같은 실행 파일은 저장만 하고 열지 않습니다.
@@ -22,6 +27,7 @@ from __future__ import annotations
 import argparse
 import html
 import http.client
+import json
 import mimetypes
 import os
 import re
@@ -33,6 +39,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import webbrowser
 import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +50,7 @@ DISCOVERY_PORT = 8099
 DISCOVERY_ASK = b"FILEDROP?1"
 DISCOVERY_REPLY = b"FILEDROP!1"
 DEFAULT_CODE = "class"
+POLL_TIMEOUT = 25.0  # 학생 탭이 새 자료를 기다리는 시간 (초)
 
 # 받자마자 자동으로 열어도 되는 확장자 (열람용만).
 # 여기에 없는 것은 저장만 하고 열지 않습니다 - 특히 실행 파일.
@@ -54,6 +62,72 @@ OPENABLE = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".heic", ".svg",
     ".mp3", ".wav", ".m4a", ".mp4", ".mov", ".avi", ".mkv",
 }
+
+# 브라우저가 그대로 보여줄 수 있는 형식. 이건 학생이 클릭할 필요조차 없습니다.
+VIEWABLE = {
+    ".pdf": "pdf",
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
+    ".bmp": "image", ".webp": "image",  # .svg 는 스크립트를 품을 수 있어 제외
+    ".txt": "text", ".md": "text", ".csv": "text",
+    ".mp4": "video", ".webm": "video", ".m4v": "video",
+    ".mp3": "audio", ".wav": "audio", ".m4a": "audio",
+}
+
+
+def view_kind(name: str) -> str:
+    """브라우저에서 바로 보여줄 수 있으면 그 종류를, 아니면 'file'."""
+    return VIEWABLE.get(Path(name).suffix.lower(), "file")
+
+
+# ---------------------------------------------------------------------------
+# 수업 화면 (선생님이 올리면 학생 탭에 저절로 뜨는 칠판)
+# ---------------------------------------------------------------------------
+
+
+class LiveBoard:
+    """지금 학생들에게 보여줄 자료 목록.
+
+    학생 탭은 /events 로 이 목록의 version 이 바뀌기를 기다리다가(long polling),
+    바뀌는 즉시 새 자료를 화면에 띄웁니다.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[dict] = []
+        self._version = 0
+        self._cv = threading.Condition()
+
+    def add(self, name: str, path: Path) -> None:
+        with self._cv:
+            CFG.files[name] = path
+            self._items = [item for item in self._items if item["name"] != name]
+            self._items.append(
+                {
+                    "name": name,
+                    "kind": view_kind(name),
+                    "size": human_size(path.stat().st_size),
+                    "at": time.strftime("%H:%M"),
+                }
+            )
+            self._version += 1
+            self._cv.notify_all()
+
+    def clear(self) -> None:
+        with self._cv:
+            self._items = []
+            self._version += 1
+            self._cv.notify_all()
+
+    def snapshot(self) -> tuple[int, list[dict]]:
+        with self._cv:
+            return self._version, list(self._items)
+
+    def wait_for_change(self, since: int, timeout: float) -> tuple[int, list[dict]]:
+        with self._cv:
+            if self._version != since:
+                return self._version, list(self._items)
+            self._cv.wait(timeout)
+            return self._version, list(self._items)
+
 
 # ---------------------------------------------------------------------------
 # 설정 (main 에서 채움)
@@ -67,6 +141,8 @@ class Config:
         self.token: str = ""  # "" 이면 코드 확인 없음
         self.max_upload: int = 0  # 0 이면 제한 없음 (바이트)
         self.auto_open: bool = False  # 받은 파일을 바로 화면에 띄울지
+        self.live: LiveBoard | None = None  # 수업 화면 모드일 때만 채워짐
+        self.title: str = "수업 자료"
 
 
 CFG = Config()
@@ -307,10 +383,17 @@ def multipart_body(files: list[Path], boundary: str):
     return total, chunks()
 
 
-def push_to(ip: str, port: int, code: str, files: list[Path], timeout: float) -> str:
+def push_to(
+    ip: str,
+    port: int,
+    code: str,
+    files: list[Path],
+    timeout: float,
+    route: str = "/upload",
+) -> str:
     boundary = "----filedrop" + secrets.token_hex(8)
     length, body = multipart_body(files, boundary)
-    path = "/upload"
+    path = route
     if code:
         path += "?k=" + urllib.parse.quote(code)
 
@@ -633,6 +716,251 @@ def render_index() -> bytes:
 </div>{script}</body></html>""".encode()
 
 
+LIVE_CSS = """
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;display:flex;flex-direction:column;background:#0f1115;color:#e9ecf2;
+  font:16px/1.5 -apple-system,"Segoe UI","Malgun Gothic",system-ui,sans-serif}
+header{display:flex;align-items:center;gap:10px;padding:10px 16px;background:#171a21;
+  border-bottom:1px solid #262b36;flex:none}
+header b{font-size:15px;font-weight:600}
+header .dot{width:9px;height:9px;border-radius:50%;background:#22c55e;flex:none}
+header .dot.off{background:#ef4444}
+header .now{color:#98a0b0;font-size:14px;margin-left:auto;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{flex:1;min-height:0;position:relative;background:#0f1115}
+main iframe,main img,main video{position:absolute;inset:0;width:100%;height:100%;
+  border:0;background:#fff}
+main img{object-fit:contain;background:#0f1115}
+.wait{position:absolute;inset:0;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:14px;color:#7d8595;text-align:center;
+  padding:24px}
+.wait .big{font-size:22px;color:#c3c9d6}
+.card{position:absolute;inset:0;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:16px;text-align:center;padding:24px}
+.card .name{font-size:22px;font-weight:600;word-break:break-all}
+.card .hint{color:#98a0b0;font-size:15px;max-width:34em}
+.card a{display:inline-block;padding:14px 26px;border-radius:10px;background:#2563eb;
+  color:#fff;text-decoration:none;font-size:17px;font-weight:600}
+footer{flex:none;display:flex;gap:8px;padding:8px 12px;background:#171a21;
+  border-top:1px solid #262b36;overflow-x:auto}
+footer button{font:inherit;font-size:14px;white-space:nowrap;padding:7px 13px;
+  border-radius:999px;border:1px solid #333a48;background:#1e222b;color:#c3c9d6;
+  cursor:pointer}
+footer button.on{background:#2563eb;border-color:#2563eb;color:#fff}
+footer:empty{display:none}
+"""
+
+LIVE_JS = """
+const stage = document.getElementById('stage');
+const tabs = document.getElementById('tabs');
+const dot = document.getElementById('dot');
+const now = document.getElementById('now');
+let version = 0, showing = null, items = [], downloaded = {};
+
+function url(name, view){
+  return 'f/' + encodeURIComponent(name) + (view ? '?view=1' : '');
+}
+
+function show(item){
+  showing = item ? item.name : null;
+  now.textContent = item ? item.name : '';
+  stage.innerHTML = '';
+  if(!item){
+    stage.innerHTML = '<div class="wait"><div class="big">수업 자료를 기다리는 중</div>'
+      + '<div>선생님이 자료를 올리면 여기에 바로 나타납니다.<br>'
+      + '이 창을 그대로 열어 두세요.</div></div>';
+    return;
+  }
+  if(item.kind === 'pdf' || item.kind === 'text'){
+    const f = document.createElement('iframe');
+    f.src = url(item.name, 1); stage.appendChild(f);
+  } else if(item.kind === 'image'){
+    const i = document.createElement('img');
+    i.src = url(item.name, 1); i.alt = item.name; stage.appendChild(i);
+  } else if(item.kind === 'video' || item.kind === 'audio'){
+    const v = document.createElement('video');
+    v.src = url(item.name, 1); v.controls = true; stage.appendChild(v);
+  } else {
+    stage.innerHTML =
+      '<div class="card"><div class="name">' + esc(item.name) + '</div>'
+      + '<div class="hint">브라우저에서 바로 볼 수 없는 형식이라 내려받습니다. '
+      + '자동으로 받아지지 않으면 아래 단추를 누르세요.</div>'
+      + '<a href="' + url(item.name, 0) + '" download>내려받기 ('
+      + esc(item.size) + ')</a></div>';
+    if(!downloaded[item.name]){
+      downloaded[item.name] = 1;
+      const a = document.createElement('a');
+      a.href = url(item.name, 0); a.download = item.name;
+      document.body.appendChild(a); a.click(); a.remove();
+    }
+  }
+}
+
+function esc(s){
+  return String(s).replace(/[&<>"]/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function paint(){
+  tabs.innerHTML = '';
+  items.forEach(item => {
+    const b = document.createElement('button');
+    b.textContent = item.at + ' ' + item.name;
+    if(item.name === showing) b.className = 'on';
+    b.onclick = () => { show(item); paint(); };
+    tabs.appendChild(b);
+  });
+}
+
+function update(next){
+  const fresh = next.length && (!items.length ||
+    next[next.length - 1].name !== (items[items.length - 1] || {}).name);
+  items = next;
+  if(!items.length) show(null);
+  else if(fresh || !items.some(i => i.name === showing)) show(items[items.length - 1]);
+  paint();
+}
+
+async function loop(){
+  for(;;){
+    try{
+      const res = await fetch('events?since=' + version, {cache: 'no-store'});
+      if(!res.ok) throw new Error(res.status);
+      const data = await res.json();
+      version = data.version;
+      dot.classList.remove('off');
+      update(data.items);
+    }catch(e){
+      dot.classList.add('off');
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+}
+show(null);
+loop();
+"""
+
+
+def render_live() -> bytes:
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(CFG.title)}</title><style>{LIVE_CSS}</style></head>
+<body>
+<header><span class="dot" id="dot"></span><b>{html.escape(CFG.title)}</b>
+  <span class="now" id="now"></span></header>
+<main id="stage"></main>
+<footer id="tabs"></footer>
+<script>{LIVE_JS}</script></body></html>""".encode()
+
+
+TEACHER_JS = """
+const drop = document.getElementById('drop');
+const picker = document.getElementById('picker');
+const bar = document.getElementById('bar');
+const fill = bar.querySelector('i');
+const log = document.getElementById('log');
+
+function upload(files){
+  if(!files.length) return;
+  const data = new FormData();
+  Array.from(files).forEach(f => data.append('file', f, f.name));
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', 'add');
+  bar.style.display = 'block';
+  log.className = 'log'; log.textContent = '올리는 중...';
+  xhr.upload.onprogress = e => {
+    if(e.lengthComputable) fill.style.width = (e.loaded / e.total * 100) + '%';
+  };
+  xhr.onload = () => {
+    fill.style.width = '0';
+    bar.style.display = 'none';
+    if(xhr.status === 200){
+      log.className = 'log';
+      log.textContent = '학생 화면에 띄웠습니다: ' + xhr.responseText;
+      setTimeout(() => location.reload(), 600);
+    } else {
+      log.className = 'log err';
+      log.textContent = '실패 (' + xhr.status + ') ' + xhr.responseText;
+    }
+  };
+  xhr.onerror = () => {
+    bar.style.display = 'none';
+    log.className = 'log err'; log.textContent = '연결이 끊겼습니다.';
+  };
+  xhr.send(data);
+}
+
+drop.addEventListener('click', () => picker.click());
+picker.addEventListener('change', () => upload(picker.files));
+['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.add('over');
+}));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.remove('over');
+}));
+drop.addEventListener('drop', e => {
+  e.preventDefault(); upload(e.dataTransfer.files);
+});
+"""
+
+
+def render_teacher(port: int) -> bytes:
+    assert CFG.live is not None
+    _, items = CFG.live.snapshot()
+    ips = lan_ips()
+    address = f"http://{ips[0] if ips else '내PC주소'}:{port}"
+
+    rows = "".join(
+        f'<li><a href="{html.escape("f/" + urllib.parse.quote(i["name"]))}"'
+        f' target="_blank">{html.escape(i["name"])}</a>'
+        f'<span class="size">{html.escape(i["at"])} · {html.escape(i["size"])}</span>'
+        "</li>"
+        for i in reversed(items)
+    )
+    listing = (
+        f'<ul>{rows}</ul><form method="post" action="clear">'
+        '<button type="submit" style="background:#b91c1c">학생 화면 비우기</button>'
+        "</form>"
+        if rows
+        else '<p class="empty">아직 올린 자료가 없습니다.</p>'
+    )
+    code_line = (
+        f'<p class="sub" style="margin:6px 0 0">칠판에 적을 코드: '
+        f"<b style=\"font-size:22px\">{html.escape(CFG.token)}</b></p>"
+        if CFG.token
+        else ""
+    )
+
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>선생님 화면 - {html.escape(CFG.title)}</title>
+<style>{PAGE_CSS}</style></head>
+<body><div class="wrap">
+<h1>선생님 화면</h1>
+<p class="sub">여기에 올리면 학생 브라우저에 바로 뜹니다.</p>
+
+<div class="card"><h2>학생에게 알려줄 주소</h2>
+  <p style="font-size:24px;font-weight:600;margin:0;word-break:break-all">
+    {html.escape(address)}</p>
+  {code_line}
+</div>
+
+<div class="card"><h2>자료 올리기</h2>
+  <div class="drop" id="drop">
+    <span>여기로 파일을 끌어놓거나 눌러서 고르기</span>
+    <input type="file" id="picker" multiple>
+  </div>
+  <div class="bar" id="bar"><i></i></div>
+  <div class="log" id="log"></div>
+</div>
+
+<div class="card"><h2>지금 올라간 자료</h2>{listing}</div>
+</div><script>{TEACHER_JS}</script></body></html>""".encode()
+
+
 def render_gate(wrong: bool) -> bytes:
     msg = '<p class="log err">코드가 맞지 않습니다.</p>' if wrong else ""
     return f"""<!doctype html>
@@ -732,14 +1060,23 @@ class Handler(BaseHTTPRequestHandler):
             cookie = urllib.parse.quote(CFG.token)
             set_cookie = (("Set-Cookie", f"fd={cookie}; Path=/; SameSite=Lax"),)
 
+        live = CFG.live is not None
         if route in ("/", "/index.html"):
+            page = render_live() if live else render_index()
+            self._send(HTTPStatus.OK, page, "text/html; charset=utf-8", set_cookie)
+        elif route == "/events" and live:
+            self._send_events(query)
+        elif route == "/teacher" and live:
             self._send(
-                HTTPStatus.OK, render_index(), "text/html; charset=utf-8", set_cookie
+                HTTPStatus.OK,
+                render_teacher(self.server.server_address[1]),
+                "text/html; charset=utf-8",
+                set_cookie,
             )
         elif route == "/all.zip":
             self._send_zip()
         elif route.startswith("/f/"):
-            self._send_file(route[3:])
+            self._send_file(route[3:], inline=bool(query.get("view")))
         elif route == "/favicon.ico":
             self._send(HTTPStatus.NO_CONTENT, b"", "image/x-icon")
         else:
@@ -747,8 +1084,19 @@ class Handler(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    # 학생 탭이 새 자료를 기다리는 곳 (long polling) ------------------------
+    def _send_events(self, query: dict) -> None:
+        assert CFG.live is not None
+        try:
+            since = int((query.get("since") or ["0"])[0])
+        except ValueError:
+            since = 0
+        version, items = CFG.live.wait_for_change(since, timeout=POLL_TIMEOUT)
+        body = json.dumps({"version": version, "items": items}).encode()
+        self._send(HTTPStatus.OK, body, "application/json; charset=utf-8")
+
     # 파일 하나 내려주기 (이어받기 지원) -----------------------------------
-    def _send_file(self, name: str) -> None:
+    def _send_file(self, name: str, inline: bool = False) -> None:
         path = CFG.files.get(name)
         if path is None or not path.is_file():
             self._text(HTTPStatus.NOT_FOUND, "그런 파일이 없습니다.")
@@ -787,12 +1135,29 @@ class Handler(BaseHTTPRequestHandler):
         base = os.path.basename(name)
         quoted = urllib.parse.quote(base)
 
+        # 브라우저 안에서 그대로 보여줄 수 있는 형식만 inline 으로 (학생이 클릭할
+        # 필요가 없어지는 지점). 그 밖의 것은 무조건 다운로드시킵니다.
+        show_inline = inline and view_kind(name) != "file"
+        if show_inline and view_kind(name) == "text":
+            # 메모장에서 저장한 한글 txt 는 UTF-8 이 아닌 경우가 많습니다.
+            head = handle.read(8192)
+            handle.seek(0)
+            try:
+                head.decode("utf-8")
+                charset = "utf-8"
+            except UnicodeDecodeError as exc:
+                # 마지막 글자가 잘려서 난 오류라면 UTF-8 이 맞습니다
+                charset = "utf-8" if exc.start >= len(head) - 4 else "euc-kr"
+            ctype = f"text/plain; charset={charset}"
+
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
-            "Content-Disposition", f"attachment; filename*=UTF-8''{quoted}"
+            "Content-Disposition",
+            f"{'inline' if show_inline else 'attachment'}; filename*=UTF-8''{quoted}",
         )
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -849,8 +1214,19 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized(query):
             self._reject_upload(HTTPStatus.FORBIDDEN, "코드가 필요합니다.")
             return
-        if urllib.parse.unquote(parsed.path) != "/upload":
+
+        route = urllib.parse.unquote(parsed.path)
+        if route == "/clear" and CFG.live is not None:
+            CFG.live.clear()
+            self._send(
+                HTTPStatus.SEE_OTHER, b"", "text/plain", (("Location", "teacher"),)
+            )
+            return
+        if route not in ("/upload", "/add"):
             self._reject_upload(HTTPStatus.NOT_FOUND, "없는 주소입니다.")
+            return
+        if route == "/add" and CFG.live is None:
+            self._reject_upload(HTTPStatus.NOT_FOUND, "수업 화면 모드가 아닙니다.")
             return
         if CFG.upload_dir is None:
             self._reject_upload(HTTPStatus.FORBIDDEN, "이 서버는 받기만 합니다 (업로드 꺼짐).")
@@ -881,7 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
                     for _ in body:  # 파일이 아닌 필드는 버림
                         pass
                     continue
-                saved.append(self._store(filename, body))
+                saved.append(self._store(filename, body, to_board=route == "/add"))
         except MultipartError as exc:
             self._reject_upload(HTTPStatus.BAD_REQUEST, str(exc))
             return
@@ -893,9 +1269,12 @@ class Handler(BaseHTTPRequestHandler):
             self._text(HTTPStatus.BAD_REQUEST, "받은 파일이 없습니다.")
             return
 
-        self._text(HTTPStatus.OK, "받았습니다:\n" + "\n".join(saved))
+        if route == "/add":
+            self._text(HTTPStatus.OK, ", ".join(saved))
+        else:
+            self._text(HTTPStatus.OK, "받았습니다:\n" + "\n".join(saved))
 
-    def _store(self, raw_name: str, body) -> str:
+    def _store(self, raw_name: str, body, to_board: bool = False) -> str:
         assert CFG.upload_dir is not None
         target = unique_path(CFG.upload_dir, safe_filename(raw_name))
         temp = target.with_name(target.name + ".part")
@@ -914,10 +1293,16 @@ class Handler(BaseHTTPRequestHandler):
             temp.unlink(missing_ok=True)
             raise
 
-        note = open_on_screen(target) if CFG.auto_open else ""
+        note = ""
+        if to_board and CFG.live is not None:
+            CFG.live.add(target.name, target)
+            note = "학생 화면에 띄움"
+        elif CFG.auto_open:
+            note = open_on_screen(target)
+
         stamp = time.strftime("%H:%M:%S")
         print(f"  [{stamp}] ← {target.name} ({human_size(written)}) {note}")
-        return f"{target.name} ({human_size(written)})"
+        return f"{target.name} ({human_size(written)})" if not to_board else target.name
 
 
 # ---------------------------------------------------------------------------
@@ -980,7 +1365,70 @@ def print_banner(port: int) -> None:
     print()
 
 
-MODES = {"send", "recv", "student", "push"}
+MODES = {"send", "recv", "student", "push", "class"}
+
+
+def print_class_banner(port: int) -> None:
+    ips = lan_ips()
+    address = f"http://{ips[0]}:{port}" if ips else f"http://(내PC주소):{port}"
+    print()
+    print("=" * 62)
+    print(f"  filedrop 수업 화면 - {CFG.title}")
+    print("-" * 62)
+    print("  ① 학생에게 칠판에 적어 줄 것")
+    print(f"       주소 : {address}")
+    if CFG.token:
+        print(f"       코드 : {CFG.token}")
+    print("     학생은 브라우저에 이 주소만 치고 그대로 두면 됩니다.")
+    print("     (설치할 것 없음. 껐다 켜도 주소만 다시 치면 끝)")
+    print()
+    print("  ② 선생님은 이 주소를 여세요 (자료를 끌어다 놓는 곳)")
+    print(f"       {address}/teacher" + (f"?k={CFG.token}" if CFG.token else ""))
+    print()
+    print("     올리는 즉시 학생 화면에 뜹니다.")
+    print("     PDF·사진·동영상·txt 는 학생이 아무것도 누르지 않아도 화면에 보이고,")
+    print("     hwp·ppt 같은 형식은 자동으로 내려받아집니다.")
+    print("-" * 62)
+    print(f"  올린 자료가 저장되는 곳: {CFG.upload_dir}")
+    print("  끝내려면 Ctrl+C")
+    print("=" * 62)
+    print()
+
+
+def run_class(args) -> int:
+    CFG.live = LiveBoard()
+    CFG.title = args.title
+    CFG.upload_dir = Path(args.dir).expanduser().resolve()
+    CFG.max_upload = max(0, args.max_mb) * 1024 * 1024
+    CFG.token = "" if args.no_code else f"{secrets.randbelow(1000000):06d}"
+
+    try:
+        CFG.upload_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"자료를 둘 폴더를 만들 수 없습니다: {exc}", file=sys.stderr)
+        return 1
+
+    for name, path in collect_files(args.paths).items():
+        CFG.live.add(name, path)
+
+    server = bind_server(args.host, args.port, auto=True)
+    port = server.server_address[1]
+    print_class_banner(port)
+
+    if not args.no_browser:
+        # 선생님 PC 에서는 자료를 올리는 화면을 바로 띄워 줍니다
+        suffix = f"?k={CFG.token}" if CFG.token else ""
+        threading.Timer(
+            0.4, webbrowser.open, [f"http://127.0.0.1:{port}/teacher{suffix}"]
+        ).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n종료합니다.")
+    finally:
+        server.server_close()
+    return 0
 
 
 def run_student(args) -> int:
@@ -1103,6 +1551,23 @@ def main(argv: list[str] | None = None) -> int:
         "--max-mb", type=int, default=0, help="파일 하나당 최대 크기(MB), 0 = 제한 없음"
     )
 
+    p_class = sub.add_parser(
+        "class",
+        parents=[common],
+        help="[선생님 PC] 학생은 브라우저 주소만 치면 자료가 저절로 화면에 뜸",
+    )
+    p_class.add_argument("paths", nargs="*", help="처음부터 띄워 둘 파일 (없어도 됨)")
+    p_class.add_argument("--title", default="수업 자료", help="학생 화면 위에 뜰 제목")
+    p_class.add_argument(
+        "--dir", default="수업자료", help="올린 자료를 둘 폴더 (기본 수업자료)"
+    )
+    p_class.add_argument(
+        "--max-mb", type=int, default=0, help="파일 하나당 최대 크기(MB), 0 = 제한 없음"
+    )
+    p_class.add_argument(
+        "--no-browser", action="store_true", help="선생님 화면을 자동으로 열지 않음"
+    )
+
     p_student = sub.add_parser(
         "student",
         parents=[common],
@@ -1143,6 +1608,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.mode == "class":
+        return run_class(args)
     if args.mode == "student":
         return run_student(args)
     if args.mode == "push":

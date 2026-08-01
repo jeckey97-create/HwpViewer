@@ -1,9 +1,11 @@
 """filedrop 자체 점검.  실행:  python -m unittest discover tools/filedrop"""
 
 import io
+import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import urllib.parse
 import urllib.request
@@ -40,6 +42,7 @@ class ServerCase(unittest.TestCase):
         fd.CFG.token = ""
         fd.CFG.max_upload = 0
         fd.CFG.auto_open = False
+        fd.CFG.live = None
 
 
 class TestHelpers(unittest.TestCase):
@@ -208,6 +211,108 @@ class TestPushToStudent(ServerCase):
         result = fd.push_to("127.0.0.1", self.port, "3학년2반", [big], timeout=20)
         self.assertTrue(result.startswith("실패"), result)
         self.assertEqual(list(self.inbox.iterdir()), [])  # .part 조각도 남지 않아야 함
+
+
+class TestLiveClassroom(ServerCase):
+    """선생님이 올리면 학생 탭에 저절로 뜨는 수업 화면."""
+
+    def setUp(self):
+        super().setUp()
+        fd.CFG.live = fd.LiveBoard()
+        fd.CFG.upload_dir = self.tmp / "수업자료"
+        fd.CFG.upload_dir.mkdir()
+        self.base = self.start_server()
+        self.port = int(self.base.rsplit(":", 1)[1])
+        self._old_timeout = fd.POLL_TIMEOUT
+        fd.POLL_TIMEOUT = 3.0
+        self.addCleanup(setattr, fd, "POLL_TIMEOUT", self._old_timeout)
+
+    def test_teacher_upload_reaches_students_instantly(self):
+        # 학생 탭이 먼저 기다리고 있는 상태
+        answer = {}
+
+        def student():
+            _, _, body = get(self.base + "/events?since=0")
+            answer.update(json.loads(body))
+
+        waiting = Thread(target=student)
+        waiting.start()
+        time.sleep(0.3)
+
+        # 선생님이 자료를 올림 (/add)
+        path = self.tmp / "학습지.pdf"
+        path.write_bytes(b"%PDF-1.4 fake")
+        self.assertEqual(
+            fd.push_to("127.0.0.1", self.port, "", [path], timeout=20, route="/add"),
+            "보냄",
+        )
+
+        waiting.join(timeout=5)
+        self.assertFalse(waiting.is_alive(), "학생 탭이 자료를 못 받았습니다")
+        self.assertEqual(answer["version"], 1)
+        self.assertEqual(answer["items"][0]["name"], "학습지.pdf")
+        self.assertEqual(answer["items"][0]["kind"], "pdf")
+
+    def test_events_returns_at_once_when_already_changed(self):
+        fd.CFG.live.add("사진.png", self._file("사진.png"))
+        started = time.monotonic()
+        _, _, body = get(self.base + "/events?since=0")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(json.loads(body)["version"], 1)
+
+    def test_events_times_out_without_hanging_forever(self):
+        started = time.monotonic()
+        _, _, body = get(self.base + "/events?since=0")
+        self.assertGreaterEqual(time.monotonic() - started, 2.5)
+        self.assertEqual(json.loads(body), {"version": 0, "items": []})
+
+    def test_clear_bumps_version(self):
+        fd.CFG.live.add("사진.png", self._file("사진.png"))
+        fd.CFG.live.clear()
+        version, items = fd.CFG.live.snapshot()
+        self.assertEqual((version, items), (2, []))
+
+    def test_viewable_files_are_shown_inline(self):
+        fd.CFG.live.add("사진.png", self._file("사진.png"))
+        _, headers, _ = get(
+            self.base + "/f/" + urllib.parse.quote("사진.png") + "?view=1"
+        )
+        self.assertTrue(headers["Content-Disposition"].startswith("inline"))
+
+    def test_hwp_is_never_shown_inline(self):
+        fd.CFG.live.add("학습지.hwpx", self._file("학습지.hwpx"))
+        _, headers, _ = get(
+            self.base + "/f/" + urllib.parse.quote("학습지.hwpx") + "?view=1"
+        )
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment"))
+        self.assertEqual(fd.view_kind("학습지.hwpx"), "file")
+
+    def test_html_and_svg_are_never_shown_inline(self):
+        for name in ("나쁜.html", "나쁜.svg"):
+            self.assertEqual(fd.view_kind(name), "file")
+
+    def test_student_page_is_served_at_root(self):
+        _, _, body = get(self.base + "/")
+        self.assertIn("수업 자료를 기다리는 중", body.decode())
+
+    def test_teacher_page_lists_materials(self):
+        fd.CFG.live.add("학습지.pdf", self._file("학습지.pdf"))
+        _, _, body = get(self.base + "/teacher")
+        self.assertIn("학습지.pdf", body.decode())
+
+    def test_cp949_text_is_labelled_correctly(self):
+        path = self.tmp / "메모.txt"
+        path.write_bytes("한글 메모".encode("euc-kr"))
+        fd.CFG.live.add("메모.txt", path)
+        _, headers, _ = get(
+            self.base + "/f/" + urllib.parse.quote("메모.txt") + "?view=1"
+        )
+        self.assertIn("euc-kr", headers["Content-Type"])
+
+    def _file(self, name):
+        path = self.tmp / name
+        path.write_bytes(b"data")
+        return path
 
 
 class TestUploadDisabled(ServerCase):
