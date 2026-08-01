@@ -12,6 +12,7 @@ import urllib.request
 import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import threading
 from threading import Thread
 
 import filedrop as fd
@@ -347,6 +348,60 @@ class TestOpenClassroom(ServerCase):
     def test_teacher_page_is_reachable_too(self):
         _, _, body = get(self.base + "/teacher")
         self.assertIn("자료 올리기", body.decode())
+
+
+class TestManyStudentsAtOnce(ServerCase):
+    """한 반이 동시에 붙어 있을 때. 자세한 부하 시험은 load_test.py 참고."""
+
+    STUDENTS = 30
+
+    def setUp(self):
+        super().setUp()
+        fd.CFG.live = fd.LiveBoard()
+        self.material = self.tmp / "학습지.pdf"
+        self.material.write_bytes(os.urandom(256 * 1024))
+        server = fd.FiledropServer(("127.0.0.1", 0), fd.Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_every_student_is_notified_and_gets_the_file(self):
+        seen = []
+        downloaded = []
+        lock = threading.Lock()
+        start = threading.Barrier(self.STUDENTS + 1, timeout=30)
+
+        def student():
+            start.wait()
+            _, _, body = get(self.base + "/events?since=0")
+            item = json.loads(body)["items"][-1]
+            _, _, blob = get(
+                self.base + "/f/" + urllib.parse.quote(item["name"])
+            )
+            with lock:
+                seen.append(item["name"])
+                downloaded.append(blob)
+
+        threads = [Thread(target=student, daemon=True) for _ in range(self.STUDENTS)]
+        for t in threads:
+            t.start()
+        start.wait(timeout=30)
+        time.sleep(0.3)  # 모두 대기 상태로 들어갈 시간
+        fd.CFG.live.add("학습지.pdf", self.material)
+
+        for t in threads:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), "알림을 못 받은 학생이 있습니다")
+
+        want = self.material.read_bytes()
+        self.assertEqual(len(seen), self.STUDENTS)
+        self.assertTrue(all(name == "학습지.pdf" for name in seen))
+        self.assertEqual(len(downloaded), self.STUDENTS)
+        self.assertTrue(all(blob == want for blob in downloaded))
+
+    def test_backlog_is_large_enough_for_a_whole_class(self):
+        self.assertGreaterEqual(fd.FiledropServer.request_queue_size, 64)
 
 
 class TestLinkExtraction(unittest.TestCase):

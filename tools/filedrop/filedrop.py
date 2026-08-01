@@ -1508,13 +1508,18 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
+class FiledropServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # 한 반이 "지금 치세요" 소리에 우르르 접속합니다. 기본 대기열(5)로는
+    # 동시에 몰릴 때 몇 명이 튕길 수 있어 넉넉히 잡습니다.
+    request_queue_size = 128
+
+
 def bind_server(host: str, port: int, auto: bool) -> ThreadingHTTPServer:
     last: OSError | None = None
     for candidate in range(port, port + (20 if auto else 1)):
         try:
-            server = ThreadingHTTPServer((host, candidate), Handler)
-            server.daemon_threads = True
-            return server
+            return FiledropServer((host, candidate), Handler)
         except OSError as exc:
             last = exc
             if candidate == port and not auto:
