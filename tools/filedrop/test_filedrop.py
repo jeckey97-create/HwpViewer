@@ -315,6 +315,148 @@ class TestLiveClassroom(ServerCase):
         return path
 
 
+class TestLinkExtraction(unittest.TestCase):
+    """문서 안에 걸린 링크를 뽑아내는 부분."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_hwpx_hyperlink(self):
+        path = self.tmp / "학습지.hwpx"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("mimetype", "application/hwp+zip")
+            zf.writestr(
+                "Contents/section0.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<hs:sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'
+                '<hp:ctrl><hp:fieldBegin type="HYPERLINK">'
+                "<hp:parameters><hp:stringParam name=\"Command\">"
+                "https://forms.gle/abc123;1;0;0</hp:stringParam>"
+                "</hp:parameters></hp:fieldBegin></hp:ctrl>"
+                "<hp:t>여기를 누르세요</hp:t></hs:sec>",
+            )
+        self.assertEqual(fd.extract_links(path), ["https://forms.gle/abc123"])
+
+    def test_docx_hyperlink(self):
+        path = self.tmp / "안내문.docx"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(
+                "word/_rels/document.xml.rels",
+                '<?xml version="1.0"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/'
+                'package/2006/relationships">'
+                '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/'
+                'officeDocument/2006/relationships/hyperlink"'
+                ' Target="https://school.example.kr/notice?id=7"'
+                ' TargetMode="External"/></Relationships>',
+            )
+            zf.writestr("word/document.xml", "<w:document/>")
+        self.assertEqual(
+            fd.extract_links(path), ["https://school.example.kr/notice?id=7"]
+        )
+
+    def test_schema_urls_are_not_treated_as_links(self):
+        path = self.tmp / "빈문서.docx"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+                'wordprocessingml/2006/main" xmlns:r="http://www.w3.org/1999/xlink"/>',
+            )
+        self.assertEqual(fd.extract_links(path), [])
+
+    def test_plain_text_links(self):
+        path = self.tmp / "메모.txt"
+        path.write_text(
+            "과제 제출은 https://forms.gle/xyz 에서.\n"
+            "참고: http://example.kr/자료 (꼭 보세요)",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            fd.extract_links(path),
+            ["https://forms.gle/xyz", "http://example.kr/자료"],
+        )
+
+    def test_utf16_document_is_scanned_too(self):
+        path = self.tmp / "옛날문서.hwp"
+        path.write_bytes(
+            b"\xd0\xcf\x11\xe0" + "링크: https://example.kr/공지".encode("utf-16-le")
+        )
+        self.assertIn("https://example.kr/", " ".join(fd.extract_links(path)))
+
+    def test_duplicates_collapse_and_limit_applies(self):
+        path = self.tmp / "많은링크.txt"
+        path.write_text(
+            " ".join(f"https://example.kr/{i}" for i in range(40))
+            + " https://example.kr/1",
+            encoding="utf-8",
+        )
+        links = fd.extract_links(path)
+        self.assertEqual(len(links), 20)
+        self.assertEqual(len(set(links)), 20)
+
+    def test_media_files_are_not_scanned(self):
+        path = self.tmp / "영상.mp4"
+        path.write_bytes(b"binary https://example.kr/hidden")
+        self.assertEqual(fd.extract_links(path), [])
+
+
+class TestLinkDelivery(ServerCase):
+    """링크가 학생 화면까지 실제로 전달되는지."""
+
+    def setUp(self):
+        super().setUp()
+        fd.CFG.live = fd.LiveBoard()
+        fd.CFG.upload_dir = self.tmp / "수업자료"
+        fd.CFG.upload_dir.mkdir()
+        self.base = self.start_server()
+        self.port = int(self.base.rsplit(":", 1)[1])
+
+    def test_uploaded_document_carries_its_links_to_students(self):
+        path = self.tmp / "학습지.hwpx"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(
+                "Contents/section0.xml",
+                "<hp:t>https://forms.gle/quiz7 에 답을 적으세요</hp:t>",
+            )
+        fd.push_to("127.0.0.1", self.port, "", [path], timeout=20, route="/add")
+
+        _, _, body = get(self.base + "/events?since=0")
+        item = json.loads(body)["items"][0]
+        self.assertEqual(item["name"], "학습지.hwpx")
+        self.assertEqual(item["kind"], "file")  # 브라우저는 hwpx 를 못 그림
+        self.assertEqual(item["links"], ["https://forms.gle/quiz7"])
+
+    def test_teacher_can_send_a_bare_link(self):
+        body = urllib.parse.urlencode(
+            {"url": "forms.gle/직접보낸링크", "label": "설문 조사"}
+        ).encode()
+        req = urllib.request.Request(self.base + "/link", data=body)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertIn(resp.status, (200, 303))
+
+        _, items = fd.CFG.live.snapshot()
+        self.assertEqual(items[0]["kind"], "link")
+        self.assertEqual(items[0]["name"], "설문 조사")
+        self.assertTrue(items[0]["url"].startswith("https://forms.gle/"))
+
+    def test_non_http_link_is_refused(self):
+        body = urllib.parse.urlencode({"url": "javascript:alert(1)"}).encode()
+        req = urllib.request.Request(self.base + "/link", data=body)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertEqual(fd.CFG.live.snapshot()[1], [])
+
+    def test_teacher_page_shows_link_count(self):
+        path = self.tmp / "안내.txt"
+        path.write_text("https://example.kr/a 와 https://example.kr/b", "utf-8")
+        fd.CFG.live.add("안내.txt", path)
+        _, _, page = get(self.base + "/teacher")
+        self.assertIn("링크 2개", page.decode())
+
+
 class TestUploadDisabled(ServerCase):
     def test_send_mode_refuses_uploads(self):
         (self.tmp / "x.txt").write_text("x")

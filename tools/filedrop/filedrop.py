@@ -80,6 +80,88 @@ def view_kind(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 문서 안에 들어 있는 링크 뽑아내기
+#   학생이 문서를 내려받고 열어야만 링크를 누를 수 있는 상황을 없애기 위한 것.
+# ---------------------------------------------------------------------------
+
+# zip(+XML) 로 되어 있는 문서들. 한글 hwpx, MS 오피스, 오픈오피스가 모두 여기 해당.
+ZIP_DOCS = {".hwpx", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"}
+TEXT_DOCS = {".txt", ".md", ".csv", ".html", ".htm", ".xml", ".json"}
+# zip 도 텍스트도 아니지만 안에 주소가 그대로 들어 있는 경우가 많은 형식들
+RAW_DOCS = {".hwp", ".doc", ".xls", ".ppt", ".pdf", ".rtf", ".hwpml"}
+
+# 한글이 들어간 주소(http://학교.kr/공지)도 잡히도록 non-ASCII 바이트를 포함시킵니다.
+_URL_RE = re.compile(rb"https?://[\w\-.~:/?#\[\]@!$&'()*+,;=%\x80-\xff]+")
+# hwpx 는 링크를 "주소;1;0;0" 처럼 저장합니다. 뒤에 붙는 숫자 꼬리를 떼어냅니다.
+_HWPX_TAIL_RE = re.compile(r";\d+(?:;\d+)*$")
+
+# 문서 형식 자체가 쓰는 주소들. 링크가 아니라 규격 이름이라 걸러야 합니다.
+_NOISE_HOSTS = {
+    "www.w3.org", "w3.org", "purl.org", "ns.adobe.com", "xml.org",
+    "www.iso.org", "iso.org", "openoffice.org", "www.openoffice.org",
+    "libreoffice.org", "www.libreoffice.org", "sun.com", "www.sun.com",
+}
+
+
+def _looks_like_schema(url: str) -> bool:
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return (
+        host in _NOISE_HOSTS
+        or host.startswith("schemas.")
+        or host.endswith(".openxmlformats.org")
+        or host.endswith(".oasis-open.org")
+        or "/schema" in url
+        or "hwpml" in url.lower()
+    )
+
+
+def _harvest(blob: bytes, found: list[str]) -> None:
+    """바이트 덩어리에서 URL 을 긁어 모읍니다 (UTF-8 과 UTF-16 둘 다)."""
+    candidates = list(_URL_RE.findall(blob))
+    if b"\x00" in blob[:4096]:  # UTF-16 로 저장된 문서일 수 있음
+        candidates += [m.replace(b"\x00", b"") for m in _URL_RE.findall(
+            blob.replace(b"\x00", b"")
+        )]
+    for raw in candidates:
+        url = raw.decode("utf-8", "ignore").rstrip(".,);:'\"<>")
+        # XML 이스케이프가 섞여 들어오는 경우
+        url = url.split("&quot;")[0].split("&amp;amp;")[0].replace("&amp;", "&")
+        url = _HWPX_TAIL_RE.sub("", url)
+        if len(url) < 12 or len(url) > 300 or _looks_like_schema(url):
+            continue
+        if url not in found:
+            found.append(url)
+
+
+def extract_links(path: Path, limit: int = 20) -> list[str]:
+    """문서 안에 걸려 있는 링크 목록. 못 찾으면 빈 목록."""
+    ext = path.suffix.lower()
+    found: list[str] = []
+    try:
+        if ext in ZIP_DOCS and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zf:
+                for info in zf.infolist():
+                    if info.file_size > 8 * 1024 * 1024:
+                        continue
+                    if Path(info.filename).suffix.lower() in (
+                        ".xml", ".rels", ".json", ".txt", ".htm", ".html", ""
+                    ):
+                        _harvest(zf.read(info), found)
+                    if len(found) >= limit:
+                        break
+        elif (
+            ext in TEXT_DOCS or ext in RAW_DOCS
+        ) and path.stat().st_size <= 32 * 1024 * 1024:
+            # 옛 .hwp / .doc 처럼 zip 이 아닌 문서도 일단 훑어봅니다. 문서 내용이
+            # 압축 저장되어 있으면 못 찾을 수 있는데, 그때는 선생님이 링크를
+            # 직접 붙여넣으면 됩니다 (선생님 화면의 '링크만 바로 보내기').
+            _harvest(path.read_bytes(), found)
+    except (OSError, zipfile.BadZipFile, MemoryError):
+        return []
+    return found[:limit]
+
+
+# ---------------------------------------------------------------------------
 # 수업 화면 (선생님이 올리면 학생 탭에 저절로 뜨는 칠판)
 # ---------------------------------------------------------------------------
 
@@ -97,19 +179,38 @@ class LiveBoard:
         self._cv = threading.Condition()
 
     def add(self, name: str, path: Path) -> None:
+        links = extract_links(path)
         with self._cv:
             CFG.files[name] = path
-            self._items = [item for item in self._items if item["name"] != name]
-            self._items.append(
+            self._push(
                 {
                     "name": name,
                     "kind": view_kind(name),
                     "size": human_size(path.stat().st_size),
+                    "links": links,
                     "at": time.strftime("%H:%M"),
                 }
             )
-            self._version += 1
-            self._cv.notify_all()
+
+    def add_link(self, url: str, label: str = "") -> None:
+        with self._cv:
+            self._push(
+                {
+                    "name": label or url,
+                    "kind": "link",
+                    "size": "",
+                    "url": url,
+                    "links": [],
+                    "at": time.strftime("%H:%M"),
+                }
+            )
+
+    def _push(self, item: dict) -> None:
+        """self._cv 를 쥔 채로 호출할 것."""
+        self._items = [old for old in self._items if old["name"] != item["name"]]
+        self._items.append(item)
+        self._version += 1
+        self._cv.notify_all()
 
     def clear(self) -> None:
         with self._cv:
@@ -742,6 +843,15 @@ main img{object-fit:contain;background:#0f1115}
 .card .hint{color:#98a0b0;font-size:15px;max-width:34em}
 .card a{display:inline-block;padding:14px 26px;border-radius:10px;background:#2563eb;
   color:#fff;text-decoration:none;font-size:17px;font-weight:600}
+.links{flex:none;display:flex;flex-wrap:wrap;gap:8px;padding:10px 12px;
+  background:#12202f;border-top:1px solid #1e3350}
+.links b{align-self:center;color:#8fb6ff;font-size:14px;font-weight:600;
+  margin-right:2px}
+.links a{display:inline-block;max-width:100%;padding:9px 15px;border-radius:8px;
+  background:#2563eb;color:#fff;text-decoration:none;font-size:15px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.links a:hover{background:#1d4ed8}
+.links:empty{display:none}
 footer{flex:none;display:flex;gap:8px;padding:8px 12px;background:#171a21;
   border-top:1px solid #262b36;overflow-x:auto}
 footer button{font:inherit;font-size:14px;white-space:nowrap;padding:7px 13px;
@@ -754,6 +864,7 @@ footer:empty{display:none}
 LIVE_JS = """
 const stage = document.getElementById('stage');
 const tabs = document.getElementById('tabs');
+const links = document.getElementById('links');
 const dot = document.getElementById('dot');
 const now = document.getElementById('now');
 let version = 0, showing = null, items = [], downloaded = {};
@@ -762,10 +873,42 @@ function url(name, view){
   return 'f/' + encodeURIComponent(name) + (view ? '?view=1' : '');
 }
 
+function label(href){
+  try{
+    const u = new URL(href);
+    const tail = decodeURI(u.pathname + u.search).replace(/\\/$/, '');
+    return u.hostname.replace(/^www\\./, '') + (tail.length > 1 ? tail : '');
+  }catch(e){ return href; }
+}
+
+function showLinks(item){
+  links.innerHTML = '';
+  const list = (item && item.links) || [];
+  if(!list.length) return;
+  const tag = document.createElement('b');
+  tag.textContent = '이 자료에 들어 있는 링크';
+  links.appendChild(tag);
+  list.forEach(href => {
+    const a = document.createElement('a');
+    a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.textContent = label(href); a.title = href;
+    links.appendChild(a);
+  });
+}
+
 function show(item){
   showing = item ? item.name : null;
   now.textContent = item ? item.name : '';
   stage.innerHTML = '';
+  showLinks(item);
+  if(item && item.kind === 'link'){
+    stage.innerHTML =
+      '<div class="card"><div class="name">' + esc(item.name) + '</div>'
+      + '<div class="hint">' + esc(item.url) + '</div>'
+      + '<a href="' + esc(item.url) + '" target="_blank" rel="noopener noreferrer">'
+      + '열기</a></div>';
+    return;
+  }
   if(!item){
     stage.innerHTML = '<div class="wait"><div class="big">수업 자료를 기다리는 중</div>'
       + '<div>선생님이 자료를 올리면 여기에 바로 나타납니다.<br>'
@@ -851,6 +994,7 @@ def render_live() -> bytes:
 <header><span class="dot" id="dot"></span><b>{html.escape(CFG.title)}</b>
   <span class="now" id="now"></span></header>
 <main id="stage"></main>
+<div class="links" id="links"></div>
 <footer id="tabs"></footer>
 <script>{LIVE_JS}</script></body></html>""".encode()
 
@@ -912,13 +1056,21 @@ def render_teacher(port: int) -> bytes:
     ips = lan_ips()
     address = f"http://{ips[0] if ips else '내PC주소'}:{port}"
 
-    rows = "".join(
-        f'<li><a href="{html.escape("f/" + urllib.parse.quote(i["name"]))}"'
-        f' target="_blank">{html.escape(i["name"])}</a>'
-        f'<span class="size">{html.escape(i["at"])} · {html.escape(i["size"])}</span>'
-        "</li>"
-        for i in reversed(items)
-    )
+    def row(item: dict) -> str:
+        if item["kind"] == "link":
+            href = html.escape(item["url"])
+            tail = "링크"
+        else:
+            href = html.escape("f/" + urllib.parse.quote(item["name"]))
+            found = len(item.get("links") or [])
+            tail = f"{item['size']} · 링크 {found}개" if found else item["size"]
+        return (
+            f'<li><a href="{href}" target="_blank">{html.escape(item["name"])}</a>'
+            f'<span class="size">{html.escape(item["at"])} · {html.escape(tail)}</span>'
+            "</li>"
+        )
+
+    rows = "".join(row(i) for i in reversed(items))
     listing = (
         f'<ul>{rows}</ul><form method="post" action="clear">'
         '<button type="submit" style="background:#b91c1c">학생 화면 비우기</button>'
@@ -955,6 +1107,18 @@ def render_teacher(port: int) -> bytes:
   </div>
   <div class="bar" id="bar"><i></i></div>
   <div class="log" id="log"></div>
+  <p class="empty" style="margin-bottom:0">문서 안에 걸린 링크는 자동으로 찾아내서
+  학생 화면에 큰 단추로 함께 띄웁니다. 학생이 문서를 열지 않아도 됩니다.</p>
+</div>
+
+<div class="card"><h2>링크만 바로 보내기</h2>
+  <form method="post" action="link">
+    <input type="text" name="url" placeholder="https://..." required
+           style="width:100%;margin-bottom:8px">
+    <input type="text" name="label" placeholder="이름 (없어도 됨)"
+           style="width:100%">
+    <button type="submit">학생 화면에 띄우기</button>
+  </form>
 </div>
 
 <div class="card"><h2>지금 올라간 자료</h2>{listing}</div>
@@ -1216,6 +1380,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         route = urllib.parse.unquote(parsed.path)
+        if route == "/link" and CFG.live is not None:
+            self._add_link()
+            return
         if route == "/clear" and CFG.live is not None:
             CFG.live.clear()
             self._send(
@@ -1273,6 +1440,37 @@ class Handler(BaseHTTPRequestHandler):
             self._text(HTTPStatus.OK, ", ".join(saved))
         else:
             self._text(HTTPStatus.OK, "받았습니다:\n" + "\n".join(saved))
+
+    # 선생님이 링크만 바로 쏘는 경우 -----------------------------------------
+    def _add_link(self) -> None:
+        assert CFG.live is not None
+        try:
+            length = min(int(self.headers.get("Content-Length", "0")), 64 * 1024)
+        except ValueError:
+            length = 0
+        fields = urllib.parse.parse_qs(
+            self.rfile.read(length).decode("utf-8", "replace")
+        )
+        url = (fields.get("url") or [""])[0].strip()
+        label = (fields.get("label") or [""])[0].strip()
+
+        # javascript: 같은 다른 방식(scheme)이 https:// 를 앞에 붙여 통과하는 일이
+        # 없도록, 방식이 적혀 있으면 http/https 인지 먼저 확인합니다.
+        scheme = re.match(r"([a-zA-Z][a-zA-Z0-9+.\-]*):", url)
+        if scheme and scheme.group(1).lower() not in ("http", "https"):
+            self._text(HTTPStatus.BAD_REQUEST, "http:// 또는 https:// 로 시작하는 주소만 됩니다.")
+            return
+        if url and not scheme:
+            url = "https://" + url
+        if not url.lower().startswith(("http://", "https://")):
+            self._text(HTTPStatus.BAD_REQUEST, "http:// 또는 https:// 로 시작하는 주소만 됩니다.")
+            return
+
+        CFG.live.add_link(url, label)
+        print(f"  [{time.strftime('%H:%M:%S')}] → 링크: {url}")
+        self._send(
+            HTTPStatus.SEE_OTHER, b"", "text/plain", (("Location", "teacher"),)
+        )
 
     def _store(self, raw_name: str, body, to_board: bool = False) -> str:
         assert CFG.upload_dir is not None
