@@ -315,6 +315,40 @@ class TestLiveClassroom(ServerCase):
         return path
 
 
+class TestClassCode(unittest.TestCase):
+    def test_default_is_open_no_code(self):
+        self.assertEqual(fd.class_code(""), "")
+
+    def test_bare_flag_generates_six_digits(self):
+        code = fd.class_code(fd.AUTO_CODE)
+        self.assertRegex(code, r"^\d{6}$")
+
+    def test_explicit_code_is_kept(self):
+        self.assertEqual(fd.class_code("3학년2반"), "3학년2반")
+
+
+class TestOpenClassroom(ServerCase):
+    """코드 없이 열어 둔 수업 화면 (기본값)."""
+
+    def setUp(self):
+        super().setUp()
+        fd.CFG.live = fd.LiveBoard()
+        fd.CFG.upload_dir = self.tmp / "수업자료"
+        fd.CFG.upload_dir.mkdir()
+        fd.CFG.token = ""
+        self.base = self.start_server()
+
+    def test_student_gets_the_board_without_typing_a_code(self):
+        _, _, body = get(self.base + "/")
+        page = body.decode()
+        self.assertIn("수업 자료를 기다리는 중", page)
+        self.assertNotIn("코드를 입력하세요", page)
+
+    def test_teacher_page_is_reachable_too(self):
+        _, _, body = get(self.base + "/teacher")
+        self.assertIn("자료 올리기", body.decode())
+
+
 class TestLinkExtraction(unittest.TestCase):
     """문서 안에 걸린 링크를 뽑아내는 부분."""
 

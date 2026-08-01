@@ -1565,6 +1565,18 @@ def print_banner(port: int) -> None:
 
 MODES = {"send", "recv", "student", "push", "class"}
 
+# --code 를 값 없이 썼을 때를 나타내는 표식 (6자리 자동 생성)
+AUTO_CODE = "\0auto"
+
+
+def class_code(value: str) -> str:
+    """수업 화면의 접속 코드를 정합니다. 기본은 '코드 없음'."""
+    if not value:
+        return ""
+    if value == AUTO_CODE:
+        return f"{secrets.randbelow(1000000):06d}"
+    return value
+
 
 def print_class_banner(port: int) -> None:
     ips = lan_ips()
@@ -1577,6 +1589,9 @@ def print_class_banner(port: int) -> None:
     print(f"       주소 : {address}")
     if CFG.token:
         print(f"       코드 : {CFG.token}")
+    else:
+        print("       (코드 없음 - 같은 랜에 있는 사람은 누구나 볼 수 있습니다.")
+        print("        코드를 쓰려면 --code 를 붙여 실행하세요)")
     print("     학생은 브라우저에 이 주소만 치고 그대로 두면 됩니다.")
     print("     (설치할 것 없음. 껐다 켜도 주소만 다시 치면 끝)")
     print()
@@ -1598,7 +1613,7 @@ def run_class(args) -> int:
     CFG.title = args.title
     CFG.upload_dir = Path(args.dir).expanduser().resolve()
     CFG.max_upload = max(0, args.max_mb) * 1024 * 1024
-    CFG.token = "" if args.no_code else f"{secrets.randbelow(1000000):06d}"
+    CFG.token = class_code(args.code)
 
     try:
         CFG.upload_dir.mkdir(parents=True, exist_ok=True)
@@ -1727,10 +1742,13 @@ def main(argv: list[str] | None = None) -> int:
     common.add_argument(
         "--host", default="0.0.0.0", help="바인딩 주소 (기본 0.0.0.0 = 모든 랜)"
     )
-    common.add_argument("--no-code", action="store_true", help="접속 코드를 쓰지 않음")
+
+    # 코드가 기본으로 켜져 있는 모드들 (수업 화면은 반대로 기본이 '코드 없음')
+    coded = argparse.ArgumentParser(add_help=False)
+    coded.add_argument("--no-code", action="store_true", help="접속 코드를 쓰지 않음")
 
     p_send = sub.add_parser(
-        "send", parents=[common], help="내 파일을 다른 컴퓨터가 받아가게 함"
+        "send", parents=[common, coded], help="내 파일을 다른 컴퓨터가 받아가게 함"
     )
     p_send.add_argument("paths", nargs="+", help="보낼 파일 또는 폴더")
     p_send.add_argument(
@@ -1741,7 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
         help="같은 페이지에서 업로드도 받기 (기본 폴더: received)",
     )
 
-    p_recv = sub.add_parser("recv", parents=[common], help="다른 컴퓨터가 나에게 보내게 함")
+    p_recv = sub.add_parser("recv", parents=[common, coded], help="다른 컴퓨터가 나에게 보내게 함")
     p_recv.add_argument(
         "--dir", default="received", help="받은 파일을 저장할 폴더 (기본 received)"
     )
@@ -1765,10 +1783,19 @@ def main(argv: list[str] | None = None) -> int:
     p_class.add_argument(
         "--no-browser", action="store_true", help="선생님 화면을 자동으로 열지 않음"
     )
+    p_class.add_argument(
+        "--code",
+        nargs="?",
+        const=AUTO_CODE,
+        default="",
+        metavar="코드",
+        help="접속 코드를 씁니다. 기본은 코드 없이 주소만으로 들어옴. "
+        "--code 만 쓰면 6자리 자동 생성, --code 1234 처럼 직접 정할 수도 있음",
+    )
 
     p_student = sub.add_parser(
         "student",
-        parents=[common],
+        parents=[common, coded],
         help="[학생 PC] 켜 두면 선생님이 보낸 파일이 자동으로 화면에 뜸",
     )
     p_student.add_argument(
@@ -1785,7 +1812,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     p_push = sub.add_parser(
-        "push", parents=[common], help="[선생님 PC] 학생 PC 들을 찾아 파일을 밀어넣음"
+        "push",
+        parents=[common, coded],
+        help="[선생님 PC] 학생 PC 들을 찾아 파일을 밀어넣음",
     )
     p_push.add_argument("paths", nargs="+", help="보낼 파일 또는 폴더")
     p_push.add_argument(
