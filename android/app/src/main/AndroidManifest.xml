@@ -61,6 +61,8 @@
             <data android:pathPattern=".*\\..*\\..*\\.hwpx" />
             <data android:pathPattern=".*\\.HWP" />
             <data android:pathPattern=".*\\.HWPX" />
+            <data android:pathPattern=".*\\.bin" />
+            <data android:pathPattern=".*\\..*\\.bin" />
         </intent-filter>
 
         <!-- 이름표 없이 오는 경우: 확장자만 보고 받는다 -->
@@ -76,6 +78,8 @@
             <data android:pathPattern=".*\\..*\\.hwpx" />
             <data android:pathPattern=".*\\.HWP" />
             <data android:pathPattern=".*\\.HWPX" />
+            <data android:pathPattern=".*\\.bin" />
+            <data android:pathPattern=".*\\..*\\.bin" />
         </intent-filter>
 
         <!-- 공유하기(보내기)로 넘겨도 받는다 -->

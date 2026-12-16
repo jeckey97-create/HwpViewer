@@ -104,8 +104,8 @@ android {
         applicationId "com.hwpviewer"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 4
-        versionName "1.0.3"
+        versionCode 5
+        versionName "1.0.4"
         manifestPlaceholders = [usesCleartextTraffic: "false"]
     }
     signingConfigs {
