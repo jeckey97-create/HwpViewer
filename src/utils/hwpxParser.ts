@@ -165,12 +165,19 @@ function paraToHtml(para: any): string {
   return `<p style="margin:4px 0;line-height:1.8;text-align:${align};">${escaped}</p>`;
 }
 
-export async function parseHwpx(fileUri: string): Promise<ParsedDocument> {
+export async function parseHwpx(
+  fileUri: string,
+  preloadedBase64?: string,
+): Promise<ParsedDocument> {
   let base64Data: string;
-  try {
-    base64Data = await RNFS.readFile(fileUri, 'base64');
-  } catch (e) {
-    throw new Error(`파일을 읽을 수 없습니다: ${e}`);
+  if (preloadedBase64) {
+    base64Data = preloadedBase64;
+  } else {
+    try {
+      base64Data = await RNFS.readFile(fileUri, 'base64');
+    } catch (e) {
+      throw new Error(`파일을 읽을 수 없습니다: ${e}`);
+    }
   }
 
   const binaryStr = atob(base64Data);
@@ -266,10 +273,24 @@ function findParas(node: any): any[] | null {
   return null;
 }
 
+export function isZipBase64(base64Data: string): boolean {
+  return base64Data.trimStart().startsWith('UEsDB');
+}
+
 export async function parseFile(fileUri: string): Promise<ParsedDocument> {
   const lower = fileUri.toLowerCase();
   if (lower.includes('.hwpx') || lower.endsWith('hwpx'))
     return parseHwpx(fileUri);
+  // 내 파일·카톡이 넘기는 content:// 주소엔 확장자가 없다 → 파일 첫 바이트로 판단한다.
+  // HWPX 는 zip 이라 'PK\x03\x04' 로 시작하고, base64 로는 'UEsDB' 로 시작한다.
+  let base64Data: string | undefined;
+  try {
+    base64Data = await RNFS.readFile(fileUri, 'base64');
+  } catch {
+    base64Data = undefined;
+  }
+  if (base64Data && isZipBase64(base64Data))
+    return parseHwpx(fileUri, base64Data);
   return {
     title: '미지원 형식',
     html: '<p style="text-align:center;color:#888;">.hwp 파일은 현재 지원되지 않습니다.<br/>.hwpx 파일을 사용해 주세요.</p>',
