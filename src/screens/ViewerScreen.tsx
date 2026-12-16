@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import {
+  Alert,
+  NativeModules,
+  Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import { WebView } from 'react-native-webview';
 import { parseFile, ParsedDocument } from '../utils/hwpxParser';
 import { convertDocumentToPdf } from '../utils/pdfConverter';
@@ -23,7 +31,46 @@ export default function ViewerScreen({ fileUri }: Props): React.JSX.Element {
     null,
   );
 
-  const fileName = getOriginalFileName(fileUri);
+  const [realName, setRealName] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const fileName = realName || getOriginalFileName(fileUri);
+  // 폰이 hwpx 를 .bin 으로 바꿔 저장한 경우 — 「hwpx로 저장」 버튼을 보여 준다
+  const needsHwpxSave = /\.bin$/i.test(fileName);
+
+  useEffect(() => {
+    let alive = true;
+    const saver = NativeModules.HwpxSaver;
+    if (saver && fileUri) {
+      saver
+        .getDisplayName(fileUri)
+        .then((n: string | null) => alive && n && setRealName(n))
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+  }, [fileUri]);
+
+  const saveAsHwpx = useCallback(async () => {
+    const saver = NativeModules.HwpxSaver;
+    if (!saver || saving) return;
+    setSaving(true);
+    try {
+      const saved: string = await saver.saveAsHwpx(fileUri);
+      Alert.alert('저장했어요', `다운로드 폴더에 「${saved}」 로 저장했어요.`);
+    } catch (e: any) {
+      Alert.alert('저장 못 했어요', e?.message || '다시 시도해 주세요.');
+    } finally {
+      setSaving(false);
+    }
+  }, [fileUri, saving]);
+
+  const headerProps = {
+    title: fileName,
+    showSave: needsHwpxSave,
+    saving,
+    onSave: saveAsHwpx,
+  };
   const isHwpxFile = isHwpxDocument(fileUri);
 
   const loadFile = useCallback(async () => {
@@ -152,7 +199,7 @@ export default function ViewerScreen({ fileUri }: Props): React.JSX.Element {
   if (viewerMode === 'pdf' && pdfUrl) {
     return (
       <View style={styles.container}>
-        <Header title={fileName} />
+        <Header {...headerProps} />
         {pdfLoadFailed ? (
           <View style={styles.center}>
             <Text style={styles.errorMsg}>문서를 열 수 없습니다.</Text>
@@ -214,23 +261,38 @@ export default function ViewerScreen({ fileUri }: Props): React.JSX.Element {
     return <View style={styles.center} />;
   }
 
-  return renderHwpxFallback(doc);
+  return renderHwpxFallback(doc, headerProps);
 }
 
-function Header({ title }: { title: string }): React.JSX.Element {
+interface HeaderProps {
+  title: string;
+  showSave?: boolean;
+  saving?: boolean;
+  onSave?: () => void;
+}
+
+function Header({ title, showSave, saving, onSave }: HeaderProps): React.JSX.Element {
   return (
     <View style={styles.header}>
       <Text style={styles.headerTitle} numberOfLines={1}>
         {title}
       </Text>
+      {showSave ? (
+        <TouchableOpacity style={styles.saveBtn} onPress={onSave} disabled={saving}>
+          <Text style={styles.saveText}>{saving ? '저장 중…' : 'hwpx로 저장'}</Text>
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }
 
-function renderHwpxFallback(doc: ParsedDocument): React.JSX.Element {
+function renderHwpxFallback(
+  doc: ParsedDocument,
+  headerProps: HeaderProps,
+): React.JSX.Element {
   return (
     <View style={styles.container}>
-      <Header title={doc.title} />
+      <Header {...headerProps} />
       <WebView
         source={{ html: doc.html }}
         style={styles.webview}
@@ -321,6 +383,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   headerTitle: { color: '#fff', fontSize: 15, fontWeight: '700', flex: 1 },
+  saveBtn: {
+    marginLeft: 8,
+    backgroundColor: '#4f8ef7',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  saveText: { color: '#fff', fontSize: 13, fontWeight: '600' },
   webview: { flex: 1, backgroundColor: '#fff' },
   hiddenWebview: { display: 'none' },
   webviewLoading: {
