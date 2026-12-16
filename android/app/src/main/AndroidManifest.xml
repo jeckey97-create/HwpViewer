@@ -25,6 +25,72 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
 
+        <!-- 2026-12-16: 실제로 쓰이는 hwp/hwpx 이름표(MIME). 내 파일·카톡·Claude 앱이 이 중 하나를 붙여 보낸다 -->
+        <intent-filter android:label="@string/app_name">
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:scheme="content" />
+            <data android:scheme="file" />
+            <data android:mimeType="application/x-hwp" />
+            <data android:mimeType="application/haansofthwp" />
+            <data android:mimeType="application/vnd.hancom.hwp" />
+            <data android:mimeType="application/hwp" />
+            <data android:mimeType="application/x-hwpx" />
+            <data android:mimeType="application/haansofthwpx" />
+            <data android:mimeType="application/vnd.hancom.hwpx" />
+            <data android:mimeType="application/hwpx" />
+            <data android:mimeType="application/hwp+zip" />
+            <data android:mimeType="application/octet-stream" />
+            <data android:mimeType="application/zip" />
+            <data android:mimeType="application/x-zip-compressed" />
+        </intent-filter>
+
+        <!-- 이름표가 위와 다르게(또는 무엇이든) 붙어 와도 확장자가 .hwp/.hwpx 면 받는다 -->
+        <intent-filter android:label="@string/app_name">
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:scheme="content" />
+            <data android:scheme="file" />
+            <data android:host="*" />
+            <data android:mimeType="*/*" />
+            <data android:pathPattern=".*\\.hwp" />
+            <data android:pathPattern=".*\\..*\\.hwp" />
+            <data android:pathPattern=".*\\..*\\..*\\.hwp" />
+            <data android:pathPattern=".*\\.hwpx" />
+            <data android:pathPattern=".*\\..*\\.hwpx" />
+            <data android:pathPattern=".*\\..*\\..*\\.hwpx" />
+            <data android:pathPattern=".*\\.HWP" />
+            <data android:pathPattern=".*\\.HWPX" />
+        </intent-filter>
+
+        <!-- 이름표 없이 오는 경우: 확장자만 보고 받는다 -->
+        <intent-filter android:label="@string/app_name">
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:scheme="content" />
+            <data android:scheme="file" />
+            <data android:host="*" />
+            <data android:pathPattern=".*\\.hwp" />
+            <data android:pathPattern=".*\\..*\\.hwp" />
+            <data android:pathPattern=".*\\.hwpx" />
+            <data android:pathPattern=".*\\..*\\.hwpx" />
+            <data android:pathPattern=".*\\.HWP" />
+            <data android:pathPattern=".*\\.HWPX" />
+        </intent-filter>
+
+        <!-- 공유하기(보내기)로 넘겨도 받는다 -->
+        <intent-filter android:label="@string/app_name">
+            <action android:name="android.intent.action.SEND" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:mimeType="application/octet-stream" />
+            <data android:mimeType="application/x-hwp" />
+            <data android:mimeType="application/haansofthwp" />
+            <data android:mimeType="application/vnd.hancom.hwp" />
+            <data android:mimeType="application/haansofthwpx" />
+            <data android:mimeType="application/vnd.hancom.hwpx" />
+            <data android:mimeType="application/zip" />
+        </intent-filter>
+
         <intent-filter android:label="@string/app_name">
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.DEFAULT" />
