@@ -2,7 +2,10 @@ package com.hwpviewer
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.appcompat.app.AlertDialog
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
@@ -13,6 +16,30 @@ class MainActivity : ReactActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     setIntent(normalizeSharedFileIntent(intent))
     super.onCreate(savedInstanceState)
+  }
+
+  private var askedThisRun = false
+
+  /**
+   * 2026-12-26: .bin 이름 고치기(BinRenamer). 허락이 없으면 한 번 물어보고 설정 화면으로 보낸다.
+   * 허락이 있으면 깨우기를 걸고 한 번 돈다.
+   */
+  override fun onResume() {
+    super.onResume()
+    if (BinRenamer.hasPermission()) { BinRenamer.start(this); return }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || askedThisRun) return
+    askedThisRun = true
+    AlertDialog.Builder(this)
+      .setTitle(".bin 이름 자동으로 고치기")
+      .setMessage("폰이 한글 파일(.hwpx)을 .bin 으로 저장하면 이 앱이 이름을 .hwpx 로 바꿔 둘게요.\n\n" +
+        "다음 화면에서 「모든 파일 접근 허용」을 켜 주세요. 켠 뒤에 새로 받는 파일만 바꾸고, 전에 받아 둔 .bin 은 그대로 둬요.")
+      .setPositiveButton("켜러 가기") { _, _ ->
+        runCatching {
+          startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+        }.onFailure { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+      }
+      .setNegativeButton("나중에", null)
+      .show()
   }
 
   override fun onNewIntent(intent: Intent) {
